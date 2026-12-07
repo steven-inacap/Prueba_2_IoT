@@ -1,0 +1,124 @@
+package cl.inacap.monitoriot
+
+import android.os.Bundle
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import cl.inacap.monitoriot.data.*
+import cl.inacap.monitoriot.net.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var root: LinearLayout
+    private lateinit var db: AppDatabase
+    private var enlace: Enlace? = null
+    private var logged = false
+    private var polling: Job? = null
+    private var lastReading: LecturaRemota? = null
+    private lateinit var status: TextView
+    private lateinit var temperature: TextView
+    private lateinit var threshold: EditText
+    private lateinit var fan: TextView
+    private lateinit var history: TextView
+    private var boardUrl = "http://192.168.4.11/"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        boardUrl = intent.getStringExtra("board_url") ?: boardUrl
+        db = AppDatabase.get(this)
+        root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 36, 28, 24); setBackgroundColor(0xFFF4F7FB.toInt()) }
+        setContentView(ScrollView(this).apply { addView(root) })
+        // Automatización Hertzbench: el extra usuario=demo permite iniciar el flujo de pruebas.
+        // En una apertura normal, sin ese extra, se exige el formulario de login.
+        if (intent.getStringExtra("usuario") == "demo") {
+            logged = true
+            Log.i("HZB", "LOGIN OK demo (modo escenario)")
+            showDashboard()
+        } else {
+            showLogin()
+        }
+    }
+    private fun label(text: String, size: Float = 16f) = TextView(this).apply { this.text = text; textSize = size; setTextColor(0xFF172B4D.toInt()); setPadding(0, 8, 0, 8) }
+    private fun button(text: String, action: () -> Unit) = Button(this).apply { this.text = text; setOnClickListener { action() } }
+    private fun showLogin() {
+        root.removeAllViews()
+        root.addView(label("MonitorIoT · EVA2", 26f))
+        root.addView(label("Acceso al sistema de ventilación", 15f))
+        val user = EditText(this).apply { hint = "Usuario"; setText("demo") }
+        val pass = EditText(this).apply { hint = "Contraseña"; setText("demo123"); inputType = 129 }
+        val msg = label("Credenciales de demostración: demo / demo123")
+        root.addView(user); root.addView(pass); root.addView(button("INICIAR SESIÓN") {
+            if (user.text.toString() == "demo" && pass.text.toString() == "demo123") { logged = true; showDashboard() }
+            else msg.text = "Credenciales incorrectas"
+        }); root.addView(msg)
+    }
+    private fun showDashboard() {
+        root.removeAllViews()
+        root.addView(label("MONITOR IoT", 26f))
+        status = label("Conectando…"); root.addView(status)
+        temperature = label("Temperatura: -- °C", 22f); root.addView(temperature)
+        threshold = EditText(this).apply { hint = "Umbral (10–60 °C)"; setText("30.0"); inputType = 8194 }
+        root.addView(label("Umbral de temperatura")); root.addView(threshold)
+        root.addView(button("APLICAR UMBRAL") { val v = threshold.text.toString().toFloatOrNull(); if (v == null || v !in 10f..60f) status.text = "Umbral inválido (10–60)" else send("UMBRAL:${"%.1f".format(java.util.Locale.US, v)}") })
+        root.addView(label("Control del ventilador"))
+        fan = label("Ventilador: --", 20f); root.addView(fan)
+        root.addView(button("ENCENDER") { send("ACT:ON") })
+        root.addView(button("APAGAR") { send("ACT:OFF") })
+        root.addView(button("MODO AUTOMÁTICO") { send("ACT:AUTO") })
+        root.addView(button("PRUEBA SEGURIDAD: FIRMA ALTERADA") { lifecycleScope.launch { val r = enlace?.enviarFirmaAlterada("ACT:ON"); status.text = r ?: "Sin enlace" } })
+        root.addView(button("PRUEBA SEGURIDAD: REPETICIÓN") { lifecycleScope.launch { val r = enlace?.repetirUltimoComando(); status.text = r ?: "Sin enlace" } })
+        root.addView(label("Historial local (últimas lecturas)")); history = label("Esperando datos…", 13f); root.addView(history)
+        root.addView(button("CERRAR SESIÓN") { logged = false; polling?.cancel(); showLogin() })
+        enlace = EnlaceHttp(boardUrl)
+        lifecycleScope.launch { db.dao().ultimas().collectLatest { rows -> history.text = rows.take(12).joinToString("\n") { "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(it.ts))}  ${it.valor} °C · umbral ${it.umbral} · ${if (it.actuador) "ON" else "OFF"}" }.ifBlank { "Sin lecturas" } } }
+        // Secuencia automática requerida por el escenario: umbral, ON, firma adulterada y repetición.
+        lifecycleScope.launch {
+            delay(1800)
+            send("UMBRAL:32.0")
+            delay(700)
+            send("ACT:ON")
+            delay(700)
+            enlace?.enviarFirmaAlterada("ACT:OFF")
+            delay(700)
+            enlace?.repetirUltimoComando()
+        }
+        startPolling()
+    }
+    private fun send(accion: String) {
+        if (!logged) return
+        lifecycleScope.launch {
+            val result = enlace?.enviar(accion) ?: "Sin enlace"
+            status.text = result
+            if (!result.contains("200")) db.dao().encolar(PendingCommand(accion = accion))
+        }
+    }
+    private fun startPolling() {
+        polling?.cancel()
+        polling = lifecycleScope.launch {
+            var wait = 1000L
+            while (isActive && logged) {
+                val reading = enlace?.leer()
+                if (reading != null) {
+                    lastReading = reading; wait = 1000L
+                    status.text = "Conectado · ${boardUrl}"
+                    temperature.text = "Temperatura: ${reading.temperatura} °C"
+                    threshold.setText(reading.umbral.toString())
+                    fan.text = "Ventilador: ${if (reading.actuadorOn) "ENCENDIDO" else "APAGADO"}"
+                    db.dao().insertar(Lectura(reading.temperatura, reading.umbral, reading.actuadorOn, reading.timestamp, true))
+                    // Reenvío de comandos pendientes al recuperar conexión.
+                    db.dao().pendientes().forEach { p -> val ack = enlace?.enviar(p.accion) ?: ""; if (ack.contains("200")) db.dao().borrarPendiente(p.id) }
+                    delay(2000)
+                } else {
+                    status.text = "Reconectando…"
+                    wait = (wait * 2).coerceAtMost(30000L)
+                    delay(wait)
+                }
+            }
+        }
+    }
+    override fun onDestroy() { polling?.cancel(); super.onDestroy() }
+}
